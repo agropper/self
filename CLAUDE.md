@@ -1,9 +1,8 @@
 # Claude Code Project Instructions
 
 ## Repository
-- **Primary remote:** `origin` = `HIEofOne/self` (all PRs and pushes go here)
-- **Upstream fork:** `upstream` = `agropper/self` (do NOT push or create PRs here without explicit permission)
-- When creating PRs, always use `--repo HIEofOne/self`
+- **`upstream` = `agropper/self`: production** (maia.agropper.xyz deploys from its main). Since 2026-12-25 (2.1.23) bug fixes go here: branch from `upstream/main`, open the PR with `--repo agropper/self`. Still ask before each push or PR here.
+- **`origin` = `HIEofOne/self`: test** (test.agropper.xyz and trustee.ai deploy from its main). Left alone until a major planned upgrade. Before one, bring agropper's fixes into it first (fast-forward its main to `upstream/main`), so the upgrade reaches agropper again as a fast-forward (`git push upstream origin/main:main`).
 
 ## Branching
 - Feature branches: `claude/<short-description>`
