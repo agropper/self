@@ -6,7 +6,7 @@ They leave out secrets and anything that would help an attacker: app and droplet
 
 ## How we work
 
-- **Two repositories.** HIEofOne/self is where development lands: every PR goes there, into `main`. agropper/self mirrors production and is promoted by fast-forward (`git push upstream origin/main:main`) only when the maintainer says so. It is frozen as the demo while the Personal AS edition is built.
+- **Two repositories.** agropper/self is production, and since 2026-12-25 (2.1.23) bug fixes land there: a branch from its `main`, a PR into it. HIEofOne/self is the test app's, left alone until a major planned upgrade; that upgrade starts by bringing agropper's fixes into it, and reaches agropper by fast-forward (`git push upstream origin/main:main`) only when the maintainer says so.
 - **One short-lived branch per task**, cut fresh from `origin/main` and named `claude/<short-description>`.
   - Never stack a PR on another PR's branch: GitHub doesn't retarget it when the base merges.
   - Never push to a branch whose PR is open: PRs are squash-merged quickly, and late commits are orphaned.
