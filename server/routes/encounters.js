@@ -13,7 +13,11 @@
  *
  * Listening is the patient's choice (feature `encounter-listening`, which
  * names the company the audio goes to), and needs ASSEMBLYAI_API_KEY on the
- * host. The drafter sees only the physician's words, never the record.
+ * host. The drafter sees only the physician's words, never the record:
+ * a paragraph of them once they pause (toDraft), or at once what they put to
+ * MAIA by name. The listening phone is given the stream's context
+ * (speechContext): the people's names, and on the patient's own phone the
+ * medications and allergies of their verified summary, for the spelling.
  */
 import { randomBytes } from 'crypto';
 import { isFeatureEnabled } from '../edition.js';
@@ -24,11 +28,14 @@ import { getDoc } from '../gnap/store.js';
 import {
   BEAT_MS, SESSIONS_PER_DAY, RESUMES_PER_DAY, listeningOf,
   newEncounter, loadEncounter, changeEncounter, listEncounters, deleteEncounter, encounterView,
-  startListening, beat, stopListening, addStatements, nameVoice, nameStatement, needsDraft, setSuggestion, claimStatement, stopByCommand
+  startListening, beat, stopListening, addStatements, nameVoice, nameStatement, needsDraft, setSuggestion, claimStatement, stopByCommand,
+  joinsParagraph, toDraft, wordsIn, MIN_DRAFT_WORDS, DRAFT_PAUSE_MS, speakersFor, otherNamesOf
 } from '../gnap/encounters.js';
 import { loadVisit, openVisit, endVisit, movePage, noteListening, listeningState, visitView, endedByPatient, visitIdFor, declineListening } from '../gnap/visit.js';
 import { isGuestHere } from '../gnap/events.js';
-import { SPEECH_PROVIDER } from '../speech.js';
+import { SPEECH_PROVIDER, speechContext } from '../speech.js';
+import { splitMedsSection, sectionBody } from '../utils/summary-sections.js';
+import { summaryPatientName } from '../privacyFilter.js';
 
 const USERS_DB = 'maia_users';
 const AS_REQUESTS_DB = 'maia_as_requests';
@@ -40,7 +47,15 @@ const ALWAYS = new Set(['stop', 'claim', 'page', 'end', 'just-me', 'not-now']);
 /** A browser's own name for itself, so the one that was listening goes on (src/speech/visitListening.ts). */
 const deviceOf = (v) => (typeof v === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(v) ? v : null);
 
-export default function setupEncounterRoutes(app, { cloudant, speech, drafter = null, log = (m) => console.warn(m), now: clock = () => Date.now() }) {
+/** The rows the speech service is told to expect on the patient's own phone: their verified summary's medications and allergies. */
+const summaryRows = (userDoc) => {
+  const summary = userDoc?.patientSummaryVerifiedAt ? String(userDoc.patientSummary || '') : '';
+  if (!summary) return [];
+  const allergies = sectionBody(summary, 'allergies').split('\n').map((l) => l.trim()).filter((l) => /^[-*•]/.test(l));
+  return [...splitMedsSection(summary).rows, ...allergies];
+};
+
+export default function setupEncounterRoutes(app, { cloudant, speech, drafter = null, draftPauseMs = DRAFT_PAUSE_MS, log = (m) => console.warn(m), now: clock = () => Date.now() }) {
   const getUser = (userId) => cloudant.getDocument(USERS_DB, userId).catch(() => null);
   const sessionUser = (req, res) => {
     const userId = requestedUserId(req) || req.session?.userId;
@@ -53,21 +68,54 @@ export default function setupEncounterRoutes(app, { cloudant, speech, drafter = 
   const drafting = new Set();
   // One conversation's drafts run one after another: one model call at a time, and each saved before the next.
   const chains = new Map();
+  const enqueue = (key, work) => {
+    const job = (chains.get(key) || Promise.resolve()).then(async () => {
+      try { await work(); } catch (e) { log(`[encounters] draft failed: ${e?.message || e}`); }
+    });
+    chains.set(key, job);
+    drafting.add(job);
+    void job.finally(() => { drafting.delete(job); if (chains.get(key) === job) chains.delete(key); });
+    return job;
+  };
+  /** The physician's paragraph so far, drafted as one: the result goes on its last statement, and covers it all. */
+  const draftParagraph = (userId, thread) => enqueue(`${userId}\n${thread}`, async () => {
+    const enc = await loadEncounter(cloudant, userId, thread);
+    const para = enc && toDraft(enc);
+    if (!para) return;
+    const result = wordsIn(para.text) >= MIN_DRAFT_WORDS ? await drafter({ text: para.text, toMaia: false }) : null;
+    await changeEncounter(cloudant, userId, thread, (d) => {
+      // More words came while it was drafted: the next pause drafts them with this.
+      const now = toDraft(d);
+      if (!now || now.id !== para.id) return false;
+      return setSuggestion(d, para.id, result, para.text);
+    });
+  });
+  // One wait per conversation: each new word of the physician's starts it again.
+  const pauses = new Map();
+  const afterPause = (userId, thread) => {
+    const key = `${userId}\n${thread}`;
+    const was = pauses.get(key);
+    if (was) { clearTimeout(was.timer); was.done(); }
+    let done = () => {};
+    const waited = new Promise((resolve) => { done = resolve; });
+    const timer = setTimeout(() => {
+      if (pauses.get(key)?.timer === timer) pauses.delete(key);
+      void draftParagraph(userId, thread).finally(done);
+    }, draftPauseMs);
+    pauses.set(key, { timer, done });
+    drafting.add(waited);
+    void waited.finally(() => drafting.delete(waited));
+  };
   const draftFrom = (userId, thread, statements) => {
     if (typeof drafter !== 'function') return;
-    const key = `${userId}\n${thread}`;
+    // Put to MAIA by name: drafted at once, on its own (a question that names no category is asked of the whole picture, draft.js).
     for (const s of statements.filter(needsDraft)) {
-      const job = (chains.get(key) || Promise.resolve()).then(async () => {
-        try {
-          // Put to MAIA (its name first): a question that names no category is asked of the whole picture (draft.js).
-          const result = await drafter({ text: s.text, toMaia: !!s.toMaia });
-          await changeEncounter(cloudant, userId, thread, (d) => setSuggestion(d, s.id, result));
-        } catch (e) { log(`[encounters] draft failed: ${e?.message || e}`); }
+      enqueue(`${userId}\n${thread}`, async () => {
+        const result = await drafter({ text: s.text, toMaia: true });
+        await changeEncounter(cloudant, userId, thread, (d) => setSuggestion(d, s.id, result));
       });
-      chains.set(key, job);
-      drafting.add(job);
-      void job.finally(() => { drafting.delete(job); if (chains.get(key) === job) chains.delete(key); });
     }
+    if (statements.some(joinsParagraph)) afterPause(userId, thread);
   };
 
   const sessionsToday = async (userId, now, resumed) => {
@@ -141,13 +189,19 @@ export default function setupEncounterRoutes(app, { cloudant, speech, drafter = 
         listen: { wanted: true, by: side, device, at: iso(now) }
       }, now);
       let stream;
-      try { stream = await speech.session(); } catch (e) {
+      try { stream = await speech.session({ speakers: speakersFor(doc || made) }); } catch (e) {
         log(`[encounters] speech token failed: ${e?.message || e}`);
         await changeEncounter(cloudant, userId, thread, (d) => stopListening(d, { session }));
         await noteListening(cloudant, userId, thread, resumed ? 'lost' : 'stopped', now);
         return fail(res, 502, 'SPEECH_UNAVAILABLE');
       }
-      return res.json({ success: true, session, beatMs: BEAT_MS, ...stream });
+      // Who is talking, for the speech service; the record's words only on the patient's own phone.
+      const enc = doc || made;
+      const context = speechContext({
+        patientName: summaryPatientName(userDoc?.patientSummary), physicianName: enc.physicianName || '',
+        otherNames: otherNamesOf(enc), solo: !!enc.solo, rows: side === 'patient' ? summaryRows(userDoc) : []
+      });
+      return res.json({ success: true, session, beatMs: BEAT_MS, ...stream, context });
     }
 
     const session = String(body.session || '');
@@ -166,7 +220,7 @@ export default function setupEncounterRoutes(app, { cloudant, speech, drafter = 
       if (op === 'claim') return claimStatement(d, { id: String(body.statement || ''), by: body.by, side, now });
       // voice: one of a voice's statements names the whole voice, from either phone (or, from the listening phone, the voice itself)
       // (Someone else may be given a name: what they said is relabelled.)
-      return body.statement ? nameStatement(d, { id: String(body.statement), speaker: body.speaker, name: body.name, now })
+      return body.statement ? nameStatement(d, { id: String(body.statement), speaker: body.speaker, name: body.name, only: body.only === true, now })
         : nameVoice(d, { session, voice: body.voice, speaker: body.speaker, name: body.name, now });
     });
     if (out?.error === 'NOT_LISTENING') return fail(res, 409, out.error, { elsewhere: !!listeningOf(existing, now), wanted: visit?.thread === thread && listeningState(visit, existing, now) === 'paused' });
@@ -314,7 +368,8 @@ export default function setupEncounterRoutes(app, { cloudant, speech, drafter = 
     }
   });
 
-  /** For tests: wait for the drafts started so far. */
-  return { settled: () => Promise.all([...drafting]) };
+  /** For tests: wait for the drafts started so far (and the pauses before them). */
+  const settled = async () => { while (drafting.size) await Promise.all([...drafting]); };
+  return { settled };
 }
 

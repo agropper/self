@@ -18,9 +18,9 @@ import { ACCESS_TYPE_V2 } from '../../server/gnap/grants.js';
 import {
   newEncounter, startListening, stopListening, beat, addStatements, nameVoice, nameStatement, needsDraft, setSuggestion, MAX_NAME,
   encounterView, listeningOf, encounterIdFor, claimStatement, markSent, LISTEN_STALE_MS, SESSIONS_PER_DAY, WAKE_MS, CLAIM_MS,
-  commandOf, stopByCommand
+  commandOf, stopByCommand, toDraft, speakersFor, PARA_GAP_MS
 } from '../../server/gnap/encounters.js';
-import { createSpeech, streamUrl, SPEECH_MODEL } from '../../server/speech.js';
+import { createSpeech, streamUrl, speechContext, termOf, SPEECH_MODEL, MIN_TURN_SILENCE, MAX_TURN_SILENCE } from '../../server/speech.js';
 
 
 const clone = (o) => (o == null ? o : JSON.parse(JSON.stringify(o)));
@@ -104,10 +104,11 @@ describe('a conversation\'s statements', () => {
     const e = enc();
     startListening(e, { by: 'patient', session: 'sess-aaaa1', now: T0 });
     addStatements(e, [{ text: 'What was her last A1c?', voice: 'A' }, { text: 'Fine', voice: 'A' }], { session: 'sess-aaaa1', now: T0 + 1 });
-    expect(needsDraft(e.statements[0])).toBe(false);
+    expect(toDraft(e)).toBeNull(); // nobody named yet
     nameVoice(e, { session: 'sess-aaaa1', voice: 'A', speaker: 'physician' });
-    expect(needsDraft(e.statements[0])).toBe(true);
-    expect(needsDraft(e.statements[1])).toBe(false); // one word
+    // Drafted as one paragraph once they pause; only words put to MAIA by name are drafted on their own, at once.
+    expect(toDraft(e)).toEqual({ id: 's2', ids: ['s1', 's2'], text: 'What was her last A1c? Fine' });
+    expect(needsDraft(e.statements[0])).toBe(false);
     setSuggestion(e, 's1', { ok: true, draft: { action: 'ask', datatypes: ['lab-results'], question: 'What was her last A1c?' }, words: 'Lab Results', by: 'model' });
     const forPhysician = encounterView(e, { side: 'physician', now: T0 + 2 });
     const forPatient = encounterView(e, { side: 'patient', now: T0 + 2 });
@@ -139,7 +140,7 @@ describe('a conversation\'s statements', () => {
     expect(encounterView(e, { side: 'physician', now: at(example.updatedAt) + 5000 })).toEqual(example);
     // The patient's phone reads the same, without the drafted request; a phone not listening, without the session.
     const forPatient = encounterView(e, { side: 'patient', now: at(example.updatedAt) + 5000 });
-    expect(forPatient.statements.map((s) => Object.keys(s).sort())).toEqual(example.statements.map(() => ['at', 'by', 'id', 'speaker', 'text', 'voice']));
+    expect(forPatient.statements.map((s) => Object.keys(s).sort())).toEqual(example.statements.map(() => ['at', 'by', 'group', 'id', 'speaker', 'text', 'voice']));
   });
 
   it('know what was put to MAIA by name, and let one of the physician\'s phones take it to send (v0.21)', () => {
@@ -158,8 +159,8 @@ describe('a conversation\'s statements', () => {
       ['s1', false], ['s2', true], ['s3', false], ['s4', false], ['s5', true], ['s6', false], ['s7', false]
     ]);
     nameVoice(e, { session, voice: 'A', speaker: 'physician' });
-    // One word is drafted when it was put to MAIA; MAIA's name alone is not.
-    expect(e.statements.map((s) => needsDraft(s))).toEqual([true, true, false, false, true, false, false]);
+    // Drafted at once: one word when it was put to MAIA; MAIA's name alone is not. The rest wait for a pause, as a paragraph.
+    expect(e.statements.map((s) => needsDraft(s))).toEqual([false, true, false, false, true, false, false]);
     expect(claimStatement(e, { id: 's2', by: 'phone-1', now: T0 + 20000 })).toEqual({ error: 'NOT_FOUND' }); // nothing drafted yet
     setSuggestion(e, 's2', { ok: true, draft: { action: 'ask', datatypes: ['patient-summary'], question: 'what else should I be asking about?' }, words: 'an answer from Patient Summary', by: 'whole-picture' });
     setSuggestion(e, 's1', { ok: false, reason: 'not-a-request' });
@@ -184,20 +185,86 @@ describe('a conversation\'s statements', () => {
     startListening(e, { by: 'patient', session, now: T0 });
     addStatements(e, [{ text: 'How have you been?', voice: 'A' }, { text: 'Better, thanks.', voice: 'B' }, { text: 'Any dizziness?', voice: 'A' }, { text: 'Hm.', voice: 'UNKNOWN' }], { session, now: T0 + 1 });
     const before = encounterView(e, { side: 'physician', now: T0 + 2 });
-    expect(before.statements.map((s) => [s.id, !!s.nameMe, s.more ?? null, !!s.held])).toEqual([
-      ['s1', true, 1, false], ['s2', true, 0, false], ['s3', false, null, true], ['s4', true, null, false]
+    // A short word the service gave no voice ("Hm.") asks nothing: it is shown as an aside.
+    expect(before.statements.map((s) => [s.id, !!s.nameMe, s.more ?? null, !!s.held, !!s.aside])).toEqual([
+      ['s1', true, 1, false, false], ['s2', true, 0, false, false], ['s3', false, null, true, false], ['s4', false, null, false, true]
     ]);
+    // The voice is shown with what it said last (the service's first labels may be wrong).
+    expect(before.statements[0].latest).toBe('Any dizziness?');
     // The patient's phone is asked the same: either phone may answer.
-    expect(encounterView(e, { side: 'patient', now: T0 + 2 }).statements.map((s) => !!s.nameMe)).toEqual([true, true, false, true]);
+    expect(encounterView(e, { side: 'patient', now: T0 + 2 }).statements.map((s) => !!s.nameMe)).toEqual([true, true, false, false]);
     // Named from one statement, as the phone not listening does: the whole voice, and what it says next.
     expect(nameStatement(e, { id: 's1', speaker: 'physician' }).changed.map((s) => s.id)).toEqual(['s1', 's3']);
     expect(addStatements(e, [{ text: 'And your sleep?', voice: 'A' }], { session, now: T0 + 3 }).added[0].speaker).toBe('physician');
-    expect(needsDraft(e.statements[0])).toBe(true);
-    expect(encounterView(e, { side: 'physician', now: T0 + 4 }).statements.filter((s) => s.nameMe || s.held).map((s) => s.id)).toEqual(['s2', 's4']);
+    // Their paragraph: back to someone else's words, over the aside.
+    expect(toDraft(e)).toEqual({ id: 's5', ids: ['s3', 's5'], text: 'Any dizziness? And your sleep?' });
+    expect(encounterView(e, { side: 'physician', now: T0 + 4 }).statements.filter((s) => s.nameMe || s.held).map((s) => s.id)).toEqual(['s2']);
     // A voice from a session that ended is still named from its statements; nothing is remembered for later.
     stopListening(e, { session });
     expect(nameStatement(e, { id: 's2', speaker: 'patient' }).changed.map((s) => s.id)).toEqual(['s2']);
     expect(e.voices).toEqual({});
+  });
+
+  it('run one person\'s words together into a paragraph to draft, back to someone else, a request, MAIA\'s name or a pause (v0.28)', () => {
+    const e = enc();
+    const session = 'sess-aaaa1';
+    startListening(e, { by: 'patient', session, now: T0 });
+    nameVoice(e, { session, voice: 'A', speaker: 'physician' });
+    nameVoice(e, { session, voice: 'B', speaker: 'patient' });
+    const say = (text, voice, dt) => addStatements(e, [{ text, voice }], { session, now: T0 + dt }).added[0];
+    say('Okay, so now,', 'A', 1000);
+    say('show me your current medications.', 'A', 2000);
+    expect(toDraft(e)).toEqual({ id: 's2', ids: ['s1', 's2'], text: 'Okay, so now, show me your current medications.' });
+    setSuggestion(e, 's2', { ok: true, draft: { action: 'read', datatypes: ['medications'] }, words: 'Current Medications', by: 'model' }, toDraft(e).text);
+    expect(toDraft(e)).toBeNull(); // drafted: nothing new to draft
+    // More of the same paragraph: drafted again, all of it.
+    say('And the allergies.', 'A', 3000);
+    expect(toDraft(e).ids).toEqual(['s1', 's2', 's3']);
+    // Someone else speaks: the next words start a new paragraph. A short word with no voice doesn't.
+    say('Mm-hmm.', 'UNKNOWN', 4000);
+    say('I take three.', 'B', 5000);
+    say('Which ones?', 'A', 6000);
+    expect(toDraft(e).ids).toEqual(['s6']);
+    // A pause longer than PARA_GAP_MS starts one too.
+    say('And the doses?', 'A', 6000 + PARA_GAP_MS + 1);
+    expect(toDraft(e).ids).toEqual(['s7']);
+    // A request sent, or words put to MAIA by name, end the paragraph before them.
+    markSent(e, 's7', 'asreq_gnap_y');
+    expect(toDraft(e)).toBeNull();
+    say('MAIA, what is the next test I should order?', 'A', 6000 + PARA_GAP_MS + 2000);
+    say('Thanks.', 'A', 6000 + PARA_GAP_MS + 3000);
+    expect(toDraft(e).ids).toEqual(['s9']);
+    // The view says when MAIA made nothing of a paragraph, and of which words.
+    setSuggestion(e, 's9', null, 'Thanks.');
+    expect(encounterView(e, { side: 'physician', now: T0 + 60000 }).statements[8]).toMatchObject({ noAsk: true, said: 'Thanks.' });
+    expect(encounterView(e, { side: 'patient', now: T0 + 60000 }).statements[8].noAsk).toBeUndefined();
+    expect(encounterView(e, { side: 'physician', now: T0 + 60000 }).statements[1].suggestion.said).toBe('Okay, so now, show me your current medications.');
+  });
+
+  it('tell as many voices apart as the visit has people, and name a voice in an earlier session where nobody had (v0.28)', () => {
+    const e = enc();
+    expect(speakersFor(e)).toBe(2);
+    expect(speakersFor({ ...e, solo: true })).toBe(2);
+    startListening(e, { by: 'patient', session: 'sess-aaaa1', now: T0 });
+    addStatements(e, [{ text: 'Hello, I am the physician.', voice: 'A' }, { text: 'I am her daughter.', voice: 'B' }], { session: 'sess-aaaa1', now: T0 + 1 });
+    nameVoice(e, { session: 'sess-aaaa1', voice: 'B', speaker: 'other', name: 'Sam Doe' });
+    expect(speakersFor(e)).toBe(3);
+    expect(speakersFor({ ...e, solo: true })).toBe(2);
+    // Interrupted: a new session, new labels. Naming A there also names what A said before, which nobody had named;
+    // a label already named in the earlier session keeps its name (the service may hand labels out in another order).
+    stopListening(e, { session: 'sess-aaaa1', now: T0 + 99 });
+    startListening(e, { by: 'patient', session: 'sess-bbbb2', now: T0 + 100, resumed: true });
+    addStatements(e, [{ text: 'Where were we?', voice: 'A' }, { text: 'The tests.', voice: 'B' }], { session: 'sess-bbbb2', now: T0 + 101 });
+    expect(nameVoice(e, { session: 'sess-bbbb2', voice: 'A', speaker: 'physician' }).changed.map((s) => s.id)).toEqual(['s1', 's3']);
+    expect(nameStatement(e, { id: 's4', speaker: 'patient' }).changed.map((s) => s.id)).toEqual(['s4']);
+    expect(e.statements[1]).toMatchObject({ speaker: 'other', name: 'Sam Doe' });
+    // Only these words: the voice keeps its name.
+    expect(nameStatement(e, { id: 's3', speaker: 'patient', only: true }).changed.map((s) => s.id)).toEqual(['s3']);
+    expect(e.statements.map((s) => s.speaker)).toEqual(['physician', 'other', 'patient', 'patient']);
+    expect(addStatements(e, [{ text: 'Right, the tests.', voice: 'A' }], { session: 'sess-bbbb2', now: T0 + 102 }).added[0].speaker).toBe('physician');
+    // The view groups each session's voice, without giving away the session.
+    const view = encounterView(e, { side: 'physician', now: T0 + 103 });
+    expect(view.statements.map((s) => s.group)).toEqual(['1A', '1B', '2A', '2B', '2A']);
   });
 
   it('write MAIA\'s name as MAIA, and take a short command for a command, never for words to MAIA (v0.22)', () => {
@@ -270,6 +337,28 @@ describe('the speech service', () => {
     });
     expect(s.url).not.toContain('secret-key');
     expect(streamUrl('x')).toContain('inactivity_timeout=600');
+    // Turns end at a sentence after a short quiet, and part way only after a long one; voices as the visit expects (2–4).
+    expect(Object.fromEntries(u.searchParams)).toMatchObject({ min_turn_silence: String(MIN_TURN_SILENCE), max_turn_silence: String(MAX_TURN_SILENCE), max_speakers: '2' });
+    expect(new URL(streamUrl('x', { speakers: 3 })).searchParams.get('max_speakers')).toBe('3');
+    expect(new URL(streamUrl('x', { speakers: 9 })).searchParams.get('max_speakers')).toBe('4');
+    expect(new URL((await speech.session({ speakers: 3 })).url).searchParams.get('max_speakers')).toBe('3');
+  });
+
+  it('is told who is talking and the words to expect, never in the address (v0.28)', () => {
+    const c = speechContext({
+      patientName: 'Robin Sample', physicianName: 'Dr. Lee Park', otherNames: ['Sam Doe'],
+      rows: ['atorvastatin-calcium 20 mg daily (p. 12)', 'levothyroxine sodium (150 mcg) (p. 14)', '- **lisinopril** 10 MG tablet', 'PENICILLIN (onset 3/2/15, recorded 4/1/15) (p. 1)', 'None', 'Not documented.']
+    });
+    expect(c.prompt).toBe("A conversation: a clinic visit between Dr. Lee Park, the physician, and Robin Sample, the patient, with Sam Doe. MAIA is the patient's AI assistant; people say its name to ask it something.");
+    expect(c.keyterms).toEqual(['MAIA', 'Robin Sample', 'Dr. Lee Park', 'Sam Doe', 'atorvastatin-calcium', 'levothyroxine sodium', 'lisinopril', 'PENICILLIN']);
+    // A guest's phone: the names only. Just me: the patient and the other person.
+    expect(speechContext({ patientName: 'Robin Sample', physicianName: 'Dr. Lee Park' }).keyterms).toEqual(['MAIA', 'Robin Sample', 'Dr. Lee Park']);
+    expect(speechContext({ patientName: 'Robin Sample', solo: true }).prompt).toMatch(/^A conversation: Robin Sample talking with someone else\./);
+    // At most 100 words, each short.
+    const many = speechContext({ rows: Array.from({ length: 150 }, (_, i) => `drug${i} 10 mg`) });
+    expect(many.keyterms).toHaveLength(100);
+    expect(termOf(`${'x'.repeat(60)} tablets`)).toBe('');
+    expect(streamUrl('x')).not.toMatch(/[?&]prompt=|Robin/);
   });
 
   it('falls back to the older token endpoint, and is off without a key', async () => {
@@ -337,7 +426,7 @@ describe('listening at the endpoints', () => {
           ? { ok: true, draft: { action: 'ask', datatypes: ['patient-summary'], question: text.replace(/^MAIA,\s*/, '') }, words: 'an answer from Patient Summary', by: 'whole-picture' }
           : { ok: false, reason: 'not-a-request' };
       },
-      now: () => clock, log: () => {}
+      now: () => clock, log: () => {}, draftPauseMs: 5
     });
     server = await serve(app);
     baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -362,6 +451,8 @@ describe('listening at the endpoints', () => {
     configured = true;
     const r = await step(THREAD, 'listen');
     expect(r.body).toMatchObject({ success: true, url: 'wss://streaming.assemblyai.com/v3/ws?token=t', sampleRate: 16000, beatMs: 20000 });
+    expect(r.body.context.keyterms[0]).toBe('MAIA');
+    expect(r.body.context.prompt).toMatch(/^A conversation: /);
     expect(r.body.session).toMatch(/^[A-Za-z0-9_-]{16}$/);
     expect((await list()).encounters[0]).toMatchObject({ thread: THREAD, listening: { by: 'patient' }, statements: [] });
     expect((await step('bad thread!', 'listen')).status).toBe(400);
@@ -378,12 +469,15 @@ describe('listening at the endpoints', () => {
     expect(drafted).toEqual([]);
     await step(THREAD, 'voice', { session, voice: 'A', speaker: 'physician' });
     await step(THREAD, 'voice', { session, voice: 'B', speaker: 'patient' });
+    await routes.settled();
+    // Their words are drafted a paragraph at a time, once they pause.
     await step(THREAD, 'said', { session, items: [{ text: 'And her potassium too?', voice: 'A' }, { text: 'Thanks for coming in today.', voice: 'A' }] });
     await routes.settled();
-    expect(drafted).toEqual(['What was her last A1c?', 'And her potassium too?', 'Thanks for coming in today.']);
+    expect(drafted).toEqual(['What was her last A1c?', 'And her potassium too? Thanks for coming in today.']);
     const both = await list(true);
     expect(both.encounters[0].statements.map((s) => [s.id, s.speaker, !!s.suggestion])).toEqual([['s1', 'physician', false], ['s2', 'patient', false], ['s3', 'physician', false], ['s4', 'physician', false]]);
-    expect(both.physician[0].statements.map((s) => s.suggestion?.words || null)).toEqual(['Lab Results', null, 'Lab Results', null]);
+    expect(both.physician[0].statements.map((s) => s.suggestion?.words || null)).toEqual(['Lab Results', null, null, 'Lab Results']);
+    expect(both.physician[0].statements[3].suggestion.said).toBe('And her potassium too? Thanks for coming in today.');
     // Stop: the voices are forgotten, the statements stay.
     await step(THREAD, 'stop', { session });
     const doc = [...cloudant.db('maia_gnap').values()].find((d) => d.type === 'gnap_encounter');
@@ -527,7 +621,8 @@ describe('listening at the endpoints', () => {
       // Their phone isn't listening, and names the voice from its first statement.
       expect((await theirs('lee', THREAD, 'voice', { statement: 's1', speaker: 'physician' })).body).toEqual({ success: true });
       await routes.settled();
-      expect(drafted).toEqual(['What was her last A1c?', 'And her potassium?']);
+      // Their latest paragraph (the patient's words, not yet named, end the one before).
+      expect(drafted).toEqual(['And her potassium?']);
       expect((await list()).encounters[0].statements.map((s) => s.speaker)).toEqual(['physician', null, 'physician']);
       // They say "stop listening" and confirm it on their phone: the patient's phone is told to stop.
       await step(THREAD, 'said', { session, items: [{ text: 'Stop listening, please.', voice: 'A' }] });

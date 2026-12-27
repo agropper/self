@@ -8,6 +8,11 @@
  * session ends: no voiceprint is kept. Audio never reaches this server.
  * Either phone names a voice, from any of its statements; until then what
  * that voice says waits, unshown and undrafted (spec v0.22).
+ *
+ * What the physician says is drafted a paragraph at a time (spec §4.4 item
+ * 12): once they pause, their words since their last request (toDraft) go
+ * to the drafter together, and the phones show the latest result in one
+ * place. Only words put to MAIA by name are drafted at once.
  */
 import { createHash } from 'crypto';
 import { GNAP_DB, getDoc, updateDoc } from './store.js';
@@ -32,6 +37,14 @@ export const RESUMES_PER_DAY = 200;
 export const LATE_MS = 2 * 60 * 1000;
 /** A statement this short is not drafted into a request, unless it was put to MAIA. */
 export const MIN_DRAFT_WORDS = 3;
+/** A paragraph: one person's statements with no one else's between, each within this long of the one before… */
+export const PARA_GAP_MS = 20 * 1000;
+/** …and no longer than this. */
+export const PARA_MAX_CHARS = 1200;
+/** The physician's words are drafted once they have paused this long. */
+export const DRAFT_PAUSE_MS = 2500;
+/** A statement the service gave no voice, this short ("Mm-hmm"), is nobody's to name: shown, never asked about. */
+export const SHORT_WORDS = 4;
 /** MAIA's name said alone ("Maya.") puts the same voice's next statement to MAIA, if it comes within this long. */
 export const WAKE_MS = 20 * 1000;
 /** A phone that took a statement to send has this long before another phone may (spec §4.4: one request per statement). */
@@ -50,7 +63,27 @@ export const isStatementId = (v) => typeof v === 'string' && /^s\d{1,4}$/.test(v
 export const voiceOf = (v) => (typeof v === 'string' && /^[A-Z]{1,2}$/.test(v) ? v : null);
 
 const iso = (now) => new Date(now).toISOString();
-const wordsIn = (text) => String(text || '').trim().split(/\s+/).filter(Boolean).length;
+export const wordsIn = (text) => String(text || '').trim().split(/\s+/).filter(Boolean).length;
+/** A short word nobody's voice came with: it neither asks who said it nor ends anyone's paragraph. */
+export const isAside = (s) => !!s && !s.speaker && !s.voice && wordsIn(s.text) <= SHORT_WORDS;
+
+/**
+ * How many voices a session of this conversation should tell apart: the
+ * patient, their guest (or, on a Just me page, the one other person), and
+ * each someone else named so far (speech.js keeps it to 2–4).
+ */
+export function speakersFor(enc) {
+  const named = new Set();
+  let unnamed = false;
+  for (const s of enc?.statements || []) {
+    if (s.speaker !== 'other') continue;
+    if (s.name) named.add(s.name.toLowerCase()); else unnamed = true;
+  }
+  const others = named.size + (unnamed ? 1 : 0);
+  return enc?.solo ? 1 + Math.max(1, others) : 2 + others;
+}
+/** The names given to someone else in this conversation. */
+export const otherNamesOf = (enc) => [...new Set((enc?.statements || []).filter((s) => s.speaker === 'other' && s.name).map((s) => s.name))];
 
 /**
  * Something said that may be a command to the speaker's own phone (spec
@@ -210,7 +243,9 @@ export function nameVoice(enc, { session, voice, speaker, name = '', now = Date.
   if (!enc.listening || enc.listening.session !== session) return { error: 'NOT_LISTENING' };
   const label = speaker === 'other' ? otherName(name) : '';
   rememberVoice(enc, session, v, speaker, label);
-  const changed = (enc.statements || []).filter((s) => s.session === session && s.voice === v && (s.speaker !== speaker || (s.name || '') !== label));
+  // That voice in this session, and what the same label said in an earlier session of this conversation that nobody named yet.
+  const changed = (enc.statements || []).filter((s) => s.voice === v
+    && (s.session === session ? s.speaker !== speaker || (s.name || '') !== label : !s.speaker));
   for (const s of changed) relabel(s, speaker, label);
   enc.updatedAt = iso(now);
   return { ok: true, changed };
@@ -222,14 +257,17 @@ export function nameVoice(enc, { session, voice, speaker, name = '', now = Date.
  * session, and what it says later while that session listens. One with no
  * voice is named alone. → the statements changed.
  */
-export function nameStatement(enc, { id, speaker, name = '', now = Date.now() }) {
+export function nameStatement(enc, { id, speaker, name = '', only = false, now = Date.now() }) {
   if (!isStatementId(id) || !SPEAKERS.includes(speaker)) return { error: 'INVALID_REQUEST' };
   const s = (enc.statements || []).find((x) => x.id === id);
   if (!s) return { error: 'NOT_FOUND' };
   const label = speaker === 'other' ? otherName(name) : '';
-  const whole = !!(s.voice && s.session);
+  // `only`: this statement alone (the service gave one person's words another's voice); the voice keeps its name.
+  const whole = !only && !!(s.voice && s.session);
+  // The voice in its session, and what the same label said in another session of this conversation that nobody named yet.
   const changed = whole
-    ? (enc.statements || []).filter((x) => x.session === s.session && x.voice === s.voice && (x === s || x.speaker !== speaker || (x.name || '') !== label))
+    ? (enc.statements || []).filter((x) => x.voice === s.voice
+      && (x.session === s.session ? x === s || x.speaker !== speaker || (x.name || '') !== label : !x.speaker))
     : [s];
   if (whole && enc.listening?.session === s.session) rememberVoice(enc, s.session, s.voice, speaker, label);
   for (const x of changed) relabel(x, speaker, label);
@@ -237,17 +275,53 @@ export function nameStatement(enc, { id, speaker, name = '', now = Date.now() })
   return { ok: true, changed };
 }
 
-/** Is this something MAIA should try to turn into a request? Only the physician's words, once. */
-export const needsDraft = (s) => !!s && s.speaker === 'physician' && !s.suggestion && !s.sent && !s.command
-  && (s.toMaia ? !!afterWake(s.text) || afterWake(s.text) === null : wordsIn(s.text) >= MIN_DRAFT_WORDS);
+/** Is this to be drafted at once, on its own? The physician's words put to MAIA by name, once. */
+export const needsDraft = (s) => !!s && s.speaker === 'physician' && !!s.toMaia && !s.suggestion && !s.sent && !s.command
+  && (!!afterWake(s.text) || afterWake(s.text) === null);
+/** Does this statement start or add to a paragraph of the physician's to draft once they pause? */
+export const joinsParagraph = (s) => !!s && s.speaker === 'physician' && !s.toMaia && !s.command && !s.sent;
 
-/** What the drafter made of a statement: a request the physician can send, or nothing to ask. */
-export function setSuggestion(enc, id, result) {
+/**
+ * The physician's paragraph to draft now, or null: their newest statement
+ * not yet drafted, with the statements of theirs just before it (no one
+ * else's between, except a short word nobody's voice came with), back to
+ * their last request or MAIA's name, within PARA_GAP_MS of each other and
+ * PARA_MAX_CHARS in all. A drafted statement in it is drafted again with
+ * the rest: the latest result covers the whole paragraph.
+ */
+export function toDraft(enc) {
+  const st = enc?.statements || [];
+  const stops = (s) => !!(s.sent || s.toMaia || s.command);
+  let end = -1;
+  for (let j = st.length - 1; j >= 0; j -= 1) {
+    const s = st[j];
+    if (s.speaker !== 'physician') continue;
+    if (stops(s) || s.suggestion) break;
+    end = j;
+    break;
+  }
+  if (end < 0) return null;
+  const para = [st[end]];
+  let chars = st[end].text.length;
+  for (let j = end - 1; j >= 0; j -= 1) {
+    const p = st[j];
+    if (isAside(p)) continue;
+    if (p.speaker !== 'physician' || stops(p)) break;
+    if (Date.parse(para[0].at) - Date.parse(p.at) > PARA_GAP_MS || chars + p.text.length + 1 > PARA_MAX_CHARS) break;
+    para.unshift(p);
+    chars += p.text.length + 1;
+  }
+  return { id: st[end].id, ids: para.map((p) => p.id), text: para.map((p) => p.text).join(' ') };
+}
+
+/** What the drafter made of a statement (or of the paragraph `said` ending with it): a request the physician can send, or nothing to ask. */
+export function setSuggestion(enc, id, result, said = '') {
   const s = (enc.statements || []).find((x) => x.id === id);
   if (!s || s.speaker !== 'physician' || s.sent) return false;
+  const words = String(said || '').slice(0, PARA_MAX_CHARS);
   s.suggestion = result?.ok && result.draft
-    ? { ...result.draft, words: result.words || '', by: result.by || null, ...(s.toMaia ? { toMaia: true } : {}) }
-    : { none: true };
+    ? { ...result.draft, words: result.words || '', by: result.by || null, ...(s.toMaia ? { toMaia: true } : {}), ...(words ? { said: words } : {}) }
+    : { none: true, ...(words ? { said: words } : {}) };
   return true;
 }
 
@@ -307,11 +381,23 @@ export function encounterView(enc, { side, now = Date.now() }) {
     if (!first.has(k)) first.set(k, s.id);
     else more.set(first.get(k), (more.get(first.get(k)) || 0) + 1);
   }
+  // What the voice said last: the service's first labels may be wrong, its later ones less so.
+  const latest = new Map();
+  for (const s of enc.statements || []) if (!s.speaker && s.voice && s.session) latest.set(`${s.session}\n${s.voice}`, s.text);
   const naming = (s) => {
     if (s.speaker) return {};
-    if (!s.voice || !s.session) return { nameMe: true };
-    const head = first.get(`${s.session}\n${s.voice}`);
-    return head === s.id ? { nameMe: true, more: more.get(s.id) || 0 } : { held: true };
+    if (!s.voice || !s.session) return isAside(s) ? { aside: true } : { nameMe: true };
+    const k = `${s.session}\n${s.voice}`;
+    const head = first.get(k);
+    return head === s.id ? { nameMe: true, more: more.get(s.id) || 0, ...(more.get(s.id) ? { latest: latest.get(k) } : {}) } : { held: true };
+  };
+  // Which statements one voice said (a session's label), so a phone can say how many a name changes.
+  // The session itself stays on the listening phone.
+  const order = new Map();
+  const groupOf = (s) => {
+    if (!s.voice || !s.session) return null;
+    if (!order.has(s.session)) order.set(s.session, order.size + 1);
+    return `${order.get(s.session)}${s.voice}`;
   };
   return {
     thread: enc.thread, physicianName: enc.physicianName || '', createdAt: enc.createdAt, updatedAt: enc.updatedAt,
@@ -321,11 +407,14 @@ export function encounterView(enc, { side, now = Date.now() }) {
     statements: (enc.statements || []).map((s) => ({
       id: s.id, at: s.at, by: s.by, speaker: s.speaker, voice: s.voice, text: s.text,
       ...(s.speaker === 'other' && s.name ? { name: s.name } : {}),
+      ...(groupOf(s) ? { group: groupOf(s) } : {}),
       ...naming(s),
       ...(s.toMaia ? { toMaia: true } : {}),
       ...(s.command ? { command: s.command } : {}),
       ...(listener && s.session === listener ? { session: s.session } : {}),
       ...(side === 'physician' && s.suggestion && !s.suggestion.none ? { suggestion: s.suggestion } : {}),
+      // Drafted, and nothing to ask: the physician's phone stops waiting for this one.
+      ...(side === 'physician' && s.suggestion?.none ? { noAsk: true, ...(s.suggestion.said ? { said: s.suggestion.said } : {}) } : {}),
       ...(s.sent ? { sent: s.sent } : {})
     }))
   };
