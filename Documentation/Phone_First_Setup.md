@@ -1,6 +1,6 @@
 # Phone-first setup — design and plan
 
-Status: **v0.27 (2026-12-24). Phases A, B, B2 (*Me and my MAIA*, §6.9), C (the QR code and *Let them in*, §6.6) and C2 (visitors in person and remote, §6.10) built (§7), with three questions to ask (§6.11) and one setup on phones and computers alike, the welcome page's accounts at its top (§6.12); decisions D1–D14 made (§8); the doctor's record as a PDF saved from their phone built (§6.7), the rest of D (the sealed record) and E (MAIA's own Wallet card) set aside; F–G proposed.**
+Status: **v0.28 (2026-12-26). Phases A, B, B2 (*Me and my MAIA*, §6.9), C (the QR code and *Let them in*, §6.6) and C2 (visitors in person and remote, §6.10) built (§7), with three questions to ask (§6.11) and one setup on phones and computers alike, the welcome page's accounts at its top (§6.12); decisions D1–D14 made (§8); the doctor's record as a PDF saved from their phone built (§6.7), the rest of D (the sealed record) and E (MAIA's own Wallet card) set aside; F–G proposed.**
 Scope: every MAIA host with patients (test.agropper.xyz; one MAIA since
 v2.1.22). Group-only hosts (trustee.ai) keep their own welcome page.
 Related: `Blinded_Notary_Spec.md` (requests, policies, the encounter; when
@@ -684,6 +684,39 @@ person or is let in by the patient they're with.
   their name (or none); the name goes on everything that voice said in the
   session, earlier words too, and on what it says next. A tap on the name of
   someone else's bubble changes it, on either person's own phone.
+- (v0.28) **Listening that can be followed** (spec v0.28 §4.4 item 12),
+  after a real visit's record showed sixty bubbles in four minutes, many of
+  one to three words, an Ask MAIA that came and went and scrolled away,
+  "You" on both phones, and names that didn't stick after an interruption:
+  - A statement is a sentence: the speech service waits 0.4 s of quiet at a
+    sentence's end and 2.4 s part way through (it was 0.64 s and 0.77 s).
+  - One person's statements are one bubble, a paragraph, until someone
+    else speaks, something else comes between, they say MAIA's name, or
+    twenty seconds pass. What to do under it (who said it, Ask your MAIA
+    twin, Asked MAIA) goes under its last statement.
+  - **Ask MAIA in one place.** The doctor's words are drafted a paragraph
+    at a time, 2.5 s after they stop. What MAIA could ask is a box above
+    their entry box, for their latest paragraph only, with **Ask MAIA** and
+    **Not now**; it goes after ten minutes, and when they put something to
+    MAIA by name, which is still sent at once and marked under it.
+  - **Names, never "You".** The patient is the name in their Patient
+    Summary (on their own phone, their MAIA ID if it has none); the doctor
+    is the name on their invitation, on both phones, and in the PDF.
+  - **Voices.** The service expects two voices, plus one for each other
+    person named. A short word it gave no voice (*Mm-hmm*) is a small bubble,
+    *Not known*, and asks nothing. *Who said this?* for a new voice shows
+    what it said last.
+  - **Who said this, on any bubble.** A tap on the name of anything said
+    aloud asks who said it, on either person's own phone, and says what the
+    answer changes: "Changes all 12 things this voice said, and what it
+    says next", or, after **Only these words**, just that bubble. A voice
+    named after an interruption also names what it said before, where
+    nobody had named it.
+  - The patient's phone tells the service who is talking and up to a
+    hundred words from the Patient Summary (medications, allergies), along
+    the stream once it is open; the doctor's phone, the names only.
+  - The audio goes out at the phone's own rate (no resampling), with the
+    browser's noise suppression and echo cancellation off.
 - (v0.24) **Writing to a guest who won't see it.** When the guest of a
   conversation signed out with no passkey, or the patient stopped their
   access, the patient's phone says so above the entry box ("Dr. Lee signed
@@ -1193,6 +1226,11 @@ Decided 2026-12-15 (after trying 2.1.9):
     many guests on a real iPhone.
 
 ## Change log
+- v0.28 (2026-12-26): listening that can be followed (§6.10): sentence
+  turns, paragraphs, Ask MAIA in one place above the doctor's entry box,
+  names instead of "You", expected voices, asides, who said this on any
+  bubble with what it changes, the stream told who is talking and the
+  summary's words, the phone's own audio rate.
 - v0.27 (2026-12-24): Welcome back names an email's other MAIAs and offers
   **Make a new MAIA** and **Change email** (§6.1, D4 revised); Activate
   listening asked until the patient answers, Not now kept on the visit

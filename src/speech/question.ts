@@ -17,6 +17,13 @@ export const withoutWake = (text: string): string => {
   return (m && t.slice(m[0].length).trim()) || t;
 };
 
+/** The words after MAIA's name when the words start with it, or null when they don't. */
+export const afterWakeWords = (text: string): string | null => {
+  const t = text || '';
+  const m = WAKE.exec(t);
+  return m ? t.slice(m[0].length).trim() : null;
+};
+
 /** MAIA's name as MAIA writes it, where the words are put to it (server/gnap/draft.js spellMaia), for the words as they are heard. */
 export const spellMaia = (text: string): string => (text || '').replace(LEAD_NAME, '$1MAIA').replace(ASKED_NAME, '$1MAIA');
 

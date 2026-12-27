@@ -1,5 +1,12 @@
 /**
- * Listening on this phone during an encounter (Documentation/Blinded_Notary_Spec.md §4.4): the microphone's audio as 16 kHz PCM, streamed straight to the speech service at the address MAIA gave (with a short-lived token), and each finished turn split into statements by voice.
+ * Listening on this phone during an encounter (Documentation/Blinded_Notary_Spec.md §4.4): the microphone's audio as PCM at the device's own rate, streamed straight to the speech service at the address MAIA gave (with a short-lived token), and each finished turn split into statements by voice.
+ *
+ * The microphone is asked for its plain sound: a phone's noise suppression
+ * quiets the person farther away, and nothing is played that an echo
+ * canceller would need to take out. The device's rate goes out as it is
+ * (the service takes 8–96 kHz), so no resampling blurs it. Once the stream
+ * is open, the context MAIA gave (who is talking, the words to expect) is
+ * sent along it, never in the address.
  *
  * Nothing is recorded: the audio goes out in 100 ms pieces and is gone. The
  * screen is kept awake while listening, because a phone's browser stops the
@@ -13,8 +20,19 @@ export interface HeardStatement { text: string; voice: string | null }
 export type EndReason = 'stopped' | 'closed' | 'quiet' | 'lost' | 'error';
 /** No audio for this long on a page that is on screen: the microphone is gone. */
 export const NO_AUDIO_MS = 5000;
-/** This many bytes not yet sent (about five seconds): the connection is gone, whatever it says. */
+/** This many bytes not yet sent (about five seconds at 16 kHz; more at a higher rate): the connection is gone, whatever it says. */
 export const STUCK_BYTES = 16000 * 2 * 5;
+/** The rates the speech service takes; a device outside them is resampled to 16 kHz. */
+export const MIN_RATE = 8000;
+export const MAX_RATE = 96000;
+/** What MAIA tells the speech service once the stream is open (server/speech.js speechContext). */
+export interface SpeechContext { prompt?: string; keyterms?: string[] }
+/** The rate the audio goes out at: the device's own, when the service takes it. */
+export const streamRate = (own: number, fallback = 16000) => (Number.isFinite(own) && own >= MIN_RATE && own <= MAX_RATE ? Math.round(own) : fallback);
+/** The address with the rate the audio goes out at. */
+export const withRate = (url: string, rate: number) => {
+  try { const u = new URL(url); u.searchParams.set('sample_rate', String(rate)); return u.toString(); } catch { return url; }
+};
 /** How long audio may take to start without the tap that some browsers want. */
 const START_MS = 3000;
 const within = <T>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<void>((r) => { setTimeout(r, ms); })]);
@@ -102,6 +120,8 @@ export class Listener {
   private watch: ReturnType<typeof setInterval> | undefined;
   private lastAudio = 0;
   private resampler: Resampler | null = null;
+  /** The rate the audio goes out at (the device's own, or the fallback). */
+  private rate = 16000;
   private pending: Int16Array[] = [];
   private pendingLen = 0;
   private done = false;
@@ -117,7 +137,7 @@ export class Listener {
     if (this.ended || this.done) return;
     const track = this.stream?.getTracks()[0];
     if (track?.readyState === 'ended') { this.finish('lost'); return; }
-    if (this.ws && this.ws.bufferedAmount > STUCK_BYTES) { this.finish('lost'); return; }
+    if (this.ws && this.ws.bufferedAmount > STUCK_BYTES * (this.rate / 16000)) { this.finish('lost'); return; }
     if (document.visibilityState === 'hidden') { this.lastAudio = Math.max(this.lastAudio, Date.now() - NO_AUDIO_MS + 2000); return; }
     if (Date.now() - this.lastAudio > NO_AUDIO_MS) this.finish('lost');
   };
@@ -141,7 +161,8 @@ export class Listener {
     if (typeof AudioWorkletNode === 'undefined') return (this.opening = Promise.reject(new Error('This browser is too old to listen.')));
     // Both start now, synchronously; their promises are awaited later.
     const mic = navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      // The room as it sounds: noise suppression would quiet the person farther from the phone.
+      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true }
     });
     // The device's own rate: a microphone feeding a context at another rate fails in some browsers.
     // The Resampler brings it to the service's rate.
@@ -162,8 +183,13 @@ export class Listener {
   /** Is audio flowing from the microphone? Not, when the browser wants a tap first. */
   get running() { return this.ctx?.state === 'running'; }
 
+  /** End the turn being spoken now: its words come back finished at once (MAIA's name was said, and the speaker stopped). */
+  endTurn() {
+    try { if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'ForceEndpoint' })); } catch { /* closed */ }
+  }
+
   /** Stream to the speech service at `url`, once the microphone is open (open() from the tap first). */
-  async start(url: string) {
+  async start(url: string, { context }: { context?: SpeechContext | null } = {}) {
     await this.open();
     if (!this.ctx || !this.stream) throw new Error('Listening stopped.');
     if (!this.running) await within(this.ctx.resume(), START_MS);
@@ -172,7 +198,9 @@ export class Listener {
     try { await this.ctx.audioWorklet.addModule(blob); } finally { URL.revokeObjectURL(blob); }
     this.source = this.ctx.createMediaStreamSource(this.stream);
     this.node = new AudioWorkletNode(this.ctx, 'maia-pcm');
-    this.resampler = new Resampler(this.ctx.sampleRate, this.sampleRate);
+    // The device's own rate when the service takes it; else resampled to the rate MAIA asked for.
+    this.rate = streamRate(this.ctx.sampleRate, this.sampleRate);
+    this.resampler = new Resampler(this.ctx.sampleRate, this.rate);
     this.node.port.onmessage = (e: MessageEvent<Float32Array>) => this.onAudio(e.data);
     this.source.connect(this.node);
     await this.keepAwake();
@@ -181,14 +209,23 @@ export class Listener {
     this.stream.getTracks()[0]?.addEventListener?.('ended', () => this.check());
 
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(url);
+      const ws = new WebSocket(withRate(url, this.rate));
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
       let begun = false;
       ws.onmessage = (e) => {
         let m: { type?: string; error?: string } & Turn;
         try { m = JSON.parse(String(e.data)); } catch { return; }
-        if (m.type === 'Begin') { begun = true; this.lastAudio = Date.now(); this.watch = setInterval(this.check, 1000); this.events.started?.(); resolve(); return; }
+        if (m.type === 'Begin') {
+          begun = true;
+          // Who is talking and the words to expect, along the stream and not in its address.
+          const prompt = typeof context?.prompt === 'string' ? context.prompt : '';
+          const keyterms = Array.isArray(context?.keyterms) ? context.keyterms.filter((k) => typeof k === 'string' && k.trim()) : [];
+          if (prompt || keyterms.length) {
+            try { ws.send(JSON.stringify({ type: 'UpdateConfiguration', ...(prompt ? { prompt } : {}), ...(keyterms.length ? { keyterms_prompt: keyterms } : {}) })); } catch { /* closed */ }
+          }
+          this.lastAudio = Date.now(); this.watch = setInterval(this.check, 1000); this.events.started?.(); resolve(); return;
+        }
         if (m.type === 'Turn') {
           if (m.end_of_turn) {
             const items = splitTurn(m);
@@ -216,7 +253,7 @@ export class Listener {
     this.pending.push(pcm);
     this.pendingLen += pcm.length;
     // 100 ms a piece (the service takes 20 ms to 1 s).
-    if (this.pendingLen < this.sampleRate / 10) return;
+    if (this.pendingLen < this.rate / 10) return;
     const chunk = new Int16Array(this.pendingLen);
     let o = 0;
     for (const p of this.pending) { chunk.set(p, o); o += p.length; }

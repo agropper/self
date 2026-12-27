@@ -12,7 +12,10 @@
  */
 import { reactive } from 'vue';
 import { Listener, type EndReason, type HeardStatement } from './listener';
-import { spellMaia } from './question';
+import { afterWakeWords, spellMaia } from './question';
+
+/** MAIA's name and a few words, then this long with nothing new: the turn is ended at once, so MAIA answers without waiting for the service's long pause. */
+export const WAKE_END_MS = 1000;
 
 /** The visit as the patient's phones are told of it (server/gnap/visit.js visitView). */
 export interface Visit {
@@ -182,14 +185,25 @@ export const startListening = async (t: ListenTarget, mic: Listener, { takeOver 
     if (at !== stops) { mic.cancel(); void post(t, 'stop', { session, reason: 'stopped' }).catch(() => null).then(tell); return false; }
     target = t;
     Object.assign(hear, { userId: t.userId, thread: t.thread, who: t.who, session, since: new Date().toISOString(), partial: '', error: '' });
+    // Words put to MAIA by name end their turn a second after they stop changing (the service waits longer for a sentence).
+    let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastPartial = '';
     mic.on({
-      partial: (text) => { if (hear.session === session) hear.partial = spellMaia(text); },
-      statements: (items) => { outbox.push({ t, session, items }); void sendAll(); },
+      partial: (text) => {
+        if (hear.session !== session) return;
+        hear.partial = spellMaia(text);
+        if (text === lastPartial) return;
+        lastPartial = text;
+        clearTimeout(wakeTimer);
+        const rest = afterWakeWords(text);
+        if (rest && rest.split(/\s+/).length >= 2) wakeTimer = setTimeout(() => { if (hear.session === session) mic.endTurn(); }, WAKE_END_MS);
+      },
+      statements: (items) => { clearTimeout(wakeTimer); lastPartial = ''; outbox.push({ t, session, items }); void sendAll(); },
       alive: () => { if (Date.now() - beatAt >= beatMs) beat(); },
       ended: (reason, detail) => { void ended(mic, t, session, reason, detail); }
     });
     listener = mic;
-    try { await mic.start(d.url); } catch (e) {
+    try { await mic.start(d.url, { context: d.context || null }); } catch (e) {
       mic.cancel();
       listener = null;
       Object.assign(hear, { session: '', partial: '' });
